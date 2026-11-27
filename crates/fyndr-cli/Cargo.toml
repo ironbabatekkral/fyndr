@@ -1,0 +1,18 @@
+[package]
+name = "fyndr-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Instant file-name search CLI and MCP server for humans and AI agents"
+
+[[bin]]
+name = "fyndr"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+ctrlc = "3.5.3"
+fyndr-core = { version = "0.1.0", path = "../fyndr-core" }
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"

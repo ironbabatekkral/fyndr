@@ -1,0 +1,12 @@
+[package]
+name = "fyndr-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Instant file-name search desktop app"
+
+[dependencies]
+chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+eframe = "0.37.0"
+fyndr-core = { version = "0.1.0", path = "../fyndr-core" }
+open = "5.4.5"

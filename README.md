@@ -1,0 +1,91 @@
+# Fyndr
+
+Instant file and folder name search for people and AI agents. One parallel index, three front ends:
+
+| Binary | What it is |
+|---|---|
+| `fyndr-gui` | Desktop app in the classic instant-search style: type, results update live; sortable columns, context menu, keyboard navigation. |
+| `fyndr` | CLI with JSON/NDJSON output designed for scripts and agents. |
+| `fyndr mcp` | MCP server (stdio) so Claude Code, Codex, omp, Cursor etc. can search your disks without walking them. |
+
+Fyndr builds its own index (parallel scan, no admin rights, no separate service) and keeps it current with
+filesystem notifications. Search is a parallel scan over an in-memory arena, so queries over millions of
+entries finish in milliseconds.
+
+> Fyndr indexes **names and metadata** (size, modified time), not file contents. Pair it with `rg` for content.
+
+## Build
+
+```powershell
+cargo build --release
+# target\release\fyndr.exe       CLI + MCP
+# target\release\fyndr-gui.exe   desktop app
+```
+
+## CLI
+
+```powershell
+fyndr index                      # all fixed drives (or the current roots)
+fyndr index D:\ C:\Users\me --exclude node_modules --exclude .git
+fyndr search "ext:rs size:>50kb" -n 20
+fyndr search report --files --sort modified --desc --format json
+fyndr search "dm:7d" --format ndjson | jq .path
+fyndr status
+fyndr watch                      # keep the index fresh in the foreground
+```
+
+Formats: `text` (default), `json` (summary + results), `ndjson` (one object per line), `paths`.
+JSON result fields: `path`, `name`, `type` (`file`/`dir`), `size`, `modified` (RFC 3339, UTC).
+
+The index lives in `%LOCALAPPDATA%\fyndr\index.bin` (override with `FYNDR_DATA_DIR`).
+
+### Query syntax
+
+Space-separated terms, all must match.
+
+| Term | Meaning |
+|---|---|
+| `foo` | name contains `foo` (case-insensitive; `-c` for case-sensitive) |
+| `"my file"` | quoted phrase |
+| `*.rs`, `te?t*` | wildcards, matched against the whole name |
+| `src\main` | a separator makes it a full-path match |
+| `!tmp` | negate any term |
+| `ext:rs;toml` | extensions |
+| `size:>10mb`, `size:1kb..5mb` | size (`b kb mb gb tb`) |
+| `dm:2024-05-01`, `dm:>2024-01-01`, `dm:7d`, `dm:<30d` | modified on / after / within last / older than |
+| `file:` `folder:` | restrict kind |
+| `path:projects` | substring of the full path |
+| `regex:^v\d+` | regex on the name (`-r` makes every term a regex) |
+
+## Use it from AI agents (MCP)
+
+```powershell
+claude mcp add fyndr -- C:\path\to\fyndr.exe mcp
+```
+
+Generic config:
+
+```json
+{ "mcpServers": { "fyndr": { "command": "C:\\path\\to\\fyndr.exe", "args": ["mcp"] } } }
+```
+
+Tools: `search_files` (query, limit, offset, sort, descending, case_sensitive, regex, type),
+`index_status`, `reindex`. The server indexes on first start and then watches for changes.
+
+## Design notes
+
+- Scan: rayon work-stealing `read_dir` walk; Windows junctions/symlinks are listed, never followed.
+- Storage: one arena per root (`names` + lowercase copy + fixed-size entries linked by parent id).
+- Live updates: `notify` events are debounced, then each changed path is reconciled individually
+  (create / modify / delete / rename, including whole subtrees). Buffer overflow triggers a rescan.
+- Defaults skip `$Recycle.Bin` and `System Volume Information`.
+
+## Limitations
+
+- Not an NTFS MFT/USN reader, so a first scan of a whole drive takes seconds to minutes instead of being instant.
+- Names and metadata only.
+- Case-insensitive matching uses Unicode lowercasing (not locale-aware Turkish i/İ folding).
+
+## License
+
+MIT
