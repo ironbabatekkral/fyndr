@@ -1432,6 +1432,7 @@ name = "fyndr-gui"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "dirs",
  "eframe",
  "fyndr-core",
  "open",

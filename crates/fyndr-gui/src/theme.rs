@@ -53,3 +53,46 @@ pub fn search_icon(p: &Painter, c: Pos2, color: Color32) {
     p.circle_stroke(Pos2::new(c.x - 1.5, c.y - 1.5), 5.0, s);
     p.line_segment([Pos2::new(c.x + 2.2, c.y + 2.2), Pos2::new(c.x + 6.5, c.y + 6.5)], s);
 }
+
+pub const BAR_TRACK: Color32 = Color32::from_rgb(0xdd, 0xdd, 0xdf);
+pub const BAR_OK: Color32 = Color32::from_rgb(0x2a, 0x7f, 0xd8);
+pub const BAR_FULL: Color32 = Color32::from_rgb(0xc9, 0x31, 0x24);
+
+/// Hard-disk glyph in the given square: grey slab with a green activity LED.
+pub fn drive_icon(p: &Painter, rect: Rect) {
+    let w = rect.width();
+    let slab = Rect::from_min_size(
+        Pos2::new(rect.left() + w * 0.05, rect.center().y - w * 0.04),
+        Vec2::new(w * 0.9, w * 0.34),
+    );
+    let top = Rect::from_min_size(
+        Pos2::new(slab.left() + w * 0.08, slab.top() - w * 0.14),
+        Vec2::new(slab.width() - w * 0.16, w * 0.2),
+    );
+    p.rect_filled(top, 3.0, Color32::from_rgb(0xb9, 0xbd, 0xc4));
+    p.rect_filled(slab, 3.0, Color32::from_rgb(0x7d, 0x82, 0x8b));
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(slab.left(), slab.top()), Vec2::new(slab.width(), 2.0)),
+        1.0,
+        Color32::from_rgb(0xd9, 0xdc, 0xe1),
+    );
+    p.circle_filled(Pos2::new(slab.left() + w * 0.12, slab.center().y + 1.0), w * 0.035, Color32::from_rgb(0x3d, 0xd6, 0x68));
+}
+
+/// Small monitor glyph for "Bu bilgisayar".
+pub fn pc_icon(p: &Painter, c: Pos2, color: Color32) {
+    p.rect_filled(Rect::from_center_size(Pos2::new(c.x, c.y - 1.0), Vec2::new(15.0, 10.0)), 1.5, color);
+    p.rect_filled(Rect::from_center_size(Pos2::new(c.x, c.y + 6.0), Vec2::new(7.0, 2.0)), 1.0, color);
+}
+
+/// Expand/collapse chevron (right when closed, down when open).
+pub fn chevron(p: &Painter, c: Pos2, open: bool, color: Color32) {
+    let s = Stroke::new(1.4, color);
+    if open {
+        p.line_segment([Pos2::new(c.x - 3.5, c.y - 1.5), Pos2::new(c.x, c.y + 2.0)], s);
+        p.line_segment([Pos2::new(c.x, c.y + 2.0), Pos2::new(c.x + 3.5, c.y - 1.5)], s);
+    } else {
+        p.line_segment([Pos2::new(c.x - 1.5, c.y - 3.5), Pos2::new(c.x + 2.0, c.y)], s);
+        p.line_segment([Pos2::new(c.x + 2.0, c.y), Pos2::new(c.x - 1.5, c.y + 3.5)], s);
+    }
+}

@@ -4,7 +4,7 @@ Instant file and folder name search for people and AI agents. One parallel index
 
 | Binary | What it is |
 |---|---|
-| `fyndr-gui` | Desktop app in the classic instant-search style: type, results update live; sortable columns, context menu, keyboard navigation. |
+| `fyndr-gui` | Desktop app. With an empty search box it is a file manager (drives with usage bars, quick-access folders, address bar, back/forward/up, hidden-file toggle, pinned folders); typing searches the whole index instantly (sortable columns, context menu, keyboard navigation). The index is rescanned on every launch. |
 | `fyndr` | CLI with JSON/NDJSON output designed for scripts and agents. |
 | `fyndr mcp` | MCP server (stdio) so Claude Code, Codex, omp, Cursor etc. can search your disks without walking them. |
 
