@@ -1371,7 +1371,11 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("Fyndr")
             .with_inner_size([1180.0, 740.0])
-            .with_min_inner_size([760.0, 420.0]),
+            .with_min_inner_size([760.0, 420.0])
+            .with_icon(
+                eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon-256.png"))
+                    .expect("embedded icon is a valid PNG"),
+            ),
         ..Default::default()
     };
     eframe::run_native(

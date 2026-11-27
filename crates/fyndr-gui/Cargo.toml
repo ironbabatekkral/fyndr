@@ -9,5 +9,8 @@ description = "Instant file-name search desktop app"
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
 dirs = "7.0.0"
 eframe = "0.37.0"
-fyndr-core = { version = "0.1.0", path = "../fyndr-core" }
+fyndr-core = { version = "0.2.0", path = "../fyndr-core" }
 open = "5.4.5"
+
+[build-dependencies]
+winresource = "0.1.34"

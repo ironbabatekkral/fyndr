@@ -1,3 +1,5 @@
+<p align="center"><img src="branding/fyndr-logo.png" width="128" alt="Fyndr logo"></p>
+
 # Fyndr
 
 Instant file and folder name search for people and AI agents. One parallel index, three front ends:
