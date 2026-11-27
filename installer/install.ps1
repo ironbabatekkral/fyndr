@@ -27,11 +27,9 @@ New-Item -ItemType Directory -Force -Path $dir | Out-Null
 foreach ($f in 'fyndr.exe', 'fyndr-gui.exe', 'uninstall.ps1') {
     Copy-Item -LiteralPath (Find-Source $f) -Destination (Join-Path $dir $f) -Force
 }
-$vbs = Join-Path $dir 'fyndr-watch.vbs'
-Set-Content -LiteralPath $vbs -Encoding ASCII -Value @(
-    'Set sh = CreateObject("WScript.Shell")',
-    ('sh.Run """' + $dir + '\fyndr.exe"" watch", 0, False')
-)
+# Older versions started the watcher through wscript.exe + a .vbs; that file is no longer used.
+Remove-Item -LiteralPath (Join-Path $dir 'fyndr-watch.vbs') -Force -ErrorAction SilentlyContinue
+$gui = Join-Path $dir 'fyndr-gui.exe'
 
 # --- PATH (user scope) ---
 $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true)
@@ -62,7 +60,7 @@ $run = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 if ($NoAutostart) {
     Remove-ItemProperty -Path $run -Name 'Fyndr' -ErrorAction SilentlyContinue
 } else {
-    Set-ItemProperty -Path $run -Name 'Fyndr' -Value "wscript.exe //B `"$vbs`""
+    Set-ItemProperty -Path $run -Name 'Fyndr' -Value "`"$gui`" --background"
 }
 
 # --- Add/Remove Programs entry ---
@@ -102,7 +100,7 @@ if ($skill) {
 
 # --- Start watcher now (builds the index on first run, then keeps it fresh) ---
 if (-not $NoAutostart) {
-    Start-Process -FilePath 'wscript.exe' -ArgumentList '//B', "`"$vbs`"" -WindowStyle Hidden
+    Start-Process -FilePath $gui -ArgumentList '--background'
 }
 
 $msg = "Fyndr $version installed to:`n$dir`n`n" +

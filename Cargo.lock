@@ -1401,7 +1401,7 @@ dependencies = [
 
 [[package]]
 name = "fyndr-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1414,7 +1414,7 @@ dependencies = [
 
 [[package]]
 name = "fyndr-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -1430,13 +1430,14 @@ dependencies = [
 
 [[package]]
 name = "fyndr-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chrono",
  "dirs",
  "eframe",
  "fyndr-core",
  "open",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 

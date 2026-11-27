@@ -1,22 +1,25 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod explorer;
+mod shell;
+mod table;
 mod theme;
 
 use eframe::egui::{
-    self, Align2, CentralPanel, Color32, FontId, Frame, Id, Key, Margin, MenuBar, Modifiers, Panel,
-    Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, pos2, vec2,
+    self, Align2, CentralPanel, Color32, Event, FontId, Frame, Id, Key, Margin, MenuBar, Modifiers, Panel,
+    PointerButton, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, pos2, vec2,
 };
 use explorer::{Listing, View};
 use fyndr_core::paths::Drive;
 use fyndr_core::{EntryRef, Hit, Live, Query, QueryOpts, SearchOpts, SortKey, paths};
-use std::path::PathBuf;
+use shell::Op;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
-use theme::{ACCENT, BORDER, ERROR, HOVER, MUTED, PANEL, SELECT, STRIPE, TEXT};
+use table::{Act, Lay, ListArgs, MenuCmd, MenuCtx, ROW_H, Selection, draw_header, fmt_num, fmt_size, list_ui};
+use theme::{ACCENT, BORDER, ERROR, HOVER, MUTED, PANEL, SELECT, TEXT};
 
 const MAX_ROWS: usize = 200_000;
-const ROW_H: f32 = 22.0;
 const SIDEBAR: Color32 = Color32::from_rgb(0x1a, 0x1a, 0x1b);
 const SIDE_ACTIVE: Color32 = Color32::from_rgb(0x37, 0x37, 0x3b);
 const HELP: &str = "\
@@ -33,19 +36,24 @@ path:projeler     tam yolda metin ara
 regex:^v\\d+       ada regex uygula
 
 Boşluklu terimlerin hepsi eşleşmelidir (AND).
-Arama kutusu boşken dosya gezgini görünür.";
+Arama kutusu boşken dosya gezgini görünür.
+
+Klavye
+  Ctrl+C / X / V     kopyala / kes / yapıştır (Windows panosuyla ortak)
+  Del / Shift+Del    geri dönüşüm kutusuna / kalıcı sil
+  F2                 yeniden adlandır
+  Alt+Enter          özellikler
+  Ctrl+Shift+N       yeni klasör
+  Ctrl+A             tümünü seç
+  Alt+←/→/↑, fare yan tuşları   geri / ileri / yukarı
+  Ctrl+L / Ctrl+F    adres çubuğu / arama
+  F5                 yenile";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Any,
     Files,
     Dirs,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Lay {
-    Search,
-    Folder,
 }
 
 struct Req {
@@ -70,15 +78,11 @@ struct Results {
 
 type Signature = (String, bool, bool, Kind, SortKey, bool, Option<String>);
 
-enum Act {
-    Select(usize),
-    Open(String),
-    Navigate(PathBuf),
-    Reveal(String),
-    Copy(String),
-    GoTo(String),
-    Pin(PathBuf),
-    Unpin(PathBuf),
+struct RenameState {
+    path: PathBuf,
+    text: String,
+    fresh: bool,
+    error: Option<String>,
 }
 
 struct App {
@@ -109,7 +113,7 @@ struct App {
     list_tx: Sender<(u64, Listing)>,
     list_rx: Receiver<(u64, Listing)>,
     loading: bool,
-    pending_select: Option<String>,
+    pending_select: Option<PathBuf>,
     drives: Vec<Drive>,
     drives_tx: Sender<Vec<Drive>>,
     drives_rx: Receiver<Vec<Drive>>,
@@ -121,7 +125,7 @@ struct App {
     pc_open: bool,
     drives_open: bool,
 
-    selected: Option<usize>,
+    sel: Selection,
     scroll_to: Option<usize>,
     scroll_state: (f32, f32),
     input_id: Id,
@@ -131,34 +135,12 @@ struct App {
     focus_address: bool,
     show_help: bool,
     notice: Option<String>,
-}
 
-fn fmt_num(n: usize) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, c) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
-            out.push('.');
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn fmt_size(n: u64) -> String {
-    const U: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let (mut v, mut u) = (n as f64, 0);
-    while v >= 1024.0 && u < U.len() - 1 {
-        v /= 1024.0;
-        u += 1;
-    }
-    if u == 0 { format!("{n} B") } else { format!("{v:.1} {}", U[u]) }
-}
-
-fn fmt_date(secs: i64) -> String {
-    chrono::DateTime::from_timestamp(secs, 0)
-        .map(|d| d.with_timezone(&chrono::Local).format("%d.%m.%Y %H:%M").to_string())
-        .unwrap_or_default()
+    op_tx: Sender<Result<(), String>>,
+    op_rx: Receiver<Result<(), String>>,
+    ops_running: usize,
+    rename: Option<RenameState>,
+    clip_files: bool,
 }
 
 fn open_path(path: &str) {
@@ -174,9 +156,31 @@ fn reveal(path: &str) {
             .spawn();
     }
     #[cfg(not(windows))]
-    if let Some(parent) = std::path::Path::new(path).parent() {
+    if let Some(parent) = Path::new(path).parent() {
         let _ = open::that(parent);
     }
+}
+
+/// `base`, `base (2)`, `base (3)` … the first name that does not exist in `dir`.
+fn unique_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let make = |n: u32| {
+        let s = if n == 1 { stem.to_owned() } else { format!("{stem} ({n})") };
+        dir.join(if ext.is_empty() { s } else { format!("{s}.{ext}") })
+    };
+    (1..).map(make).find(|p| !p.exists()).expect("some name is free")
+}
+
+fn valid_file_name(s: &str) -> Result<(), &'static str> {
+    if s.trim().is_empty() {
+        return Err("Ad boş olamaz");
+    }
+    if s.chars().any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|')) {
+        return Err("Ad şu karakterleri içeremez: \\ / : * ? \" < > |");
+    }
+    if s.ends_with('.') || s.ends_with(' ') {
+        return Err("Ad nokta veya boşlukla bitemez");
+    }
+    Ok(())
 }
 
 fn spawn_worker(live: Live, ctx: egui::Context, rx: Receiver<Req>, tx: Sender<Resp>) {
@@ -200,223 +204,6 @@ fn spawn_worker(live: Live, ctx: egui::Context, rx: Receiver<Req>, tx: Sender<Re
             ctx.request_repaint();
         }
     });
-}
-
-// ------------------------------------------------------------------ table drawing
-
-struct Col {
-    l: f32,
-    r: f32,
-    right: bool,
-}
-
-/// Column rectangles: `[name, c1, c2, c3]`.
-/// Search: name, path, size, modified. Folder: name, modified, type, size.
-fn columns(rect: Rect, lay: Lay) -> [Col; 4] {
-    let right = rect.right() - 12.0;
-    let name_l = rect.left() + 34.0;
-    match lay {
-        Lay::Search => {
-            let date = Col { l: right - 120.0, r: right, right: false };
-            let size = Col { l: date.l - 14.0 - 80.0, r: date.l - 14.0, right: true };
-            let name_w = ((size.l - 12.0 - name_l) * 0.38).clamp(140.0, 480.0);
-            let name = Col { l: name_l, r: name_l + name_w, right: false };
-            let path = Col { l: name.r + 12.0, r: size.l - 12.0, right: false };
-            [name, path, size, date]
-        }
-        Lay::Folder => {
-            let size = Col { l: right - 80.0, r: right, right: true };
-            let ty = Col { l: size.l - 14.0 - 130.0, r: size.l - 14.0, right: false };
-            let date = Col { l: ty.l - 14.0 - 140.0, r: ty.l - 14.0, right: false };
-            let name = Col { l: name_l, r: date.l - 12.0, right: false };
-            [name, date, ty, size]
-        }
-    }
-}
-
-fn header_fields(lay: Lay) -> [(&'static str, Option<SortKey>); 4] {
-    match lay {
-        Lay::Search => [
-            ("Ad", Some(SortKey::Name)),
-            ("Yol", Some(SortKey::Path)),
-            ("Boyut", Some(SortKey::Size)),
-            ("Değiştirilme", Some(SortKey::Modified)),
-        ],
-        Lay::Folder => [
-            ("Ad", Some(SortKey::Name)),
-            ("Değiştirilme", Some(SortKey::Modified)),
-            ("Tür", None),
-            ("Boyut", Some(SortKey::Size)),
-        ],
-    }
-}
-
-fn cell_text(h: &Hit, lay: Lay, col: usize) -> String {
-    let size = || if h.is_dir { String::new() } else { fmt_size(h.size) };
-    match (lay, col) {
-        (Lay::Search, 1) => std::path::Path::new(&h.path)
-            .parent()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default(),
-        (Lay::Search, 2) => size(),
-        (Lay::Search, 3) => fmt_date(h.modified),
-        (Lay::Folder, 1) => fmt_date(h.modified),
-        (Lay::Folder, 2) => explorer::type_name(h),
-        (Lay::Folder, 3) => size(),
-        _ => String::new(),
-    }
-}
-
-fn draw_header(ui: &mut egui::Ui, lay: Lay, sort: &mut SortKey, desc: &mut bool) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-    ui.painter().rect_filled(rect, 0.0, PANEL);
-    let cols = columns(rect, lay);
-    let arrow = if *desc { "  ↓" } else { "  ↑" };
-    for (i, (label, key)) in header_fields(lay).into_iter().enumerate() {
-        let c = &cols[i];
-        let cell = Rect::from_min_max(pos2(c.l - 4.0, rect.top()), pos2(c.r + 4.0, rect.bottom()));
-        let resp = ui.interact(cell, ui.scope_id().with(("hdr", i)), Sense::click());
-        let active = key.is_some_and(|k| k == *sort);
-        if key.is_some() && resp.hovered() {
-            ui.painter().rect_filled(cell, 0.0, HOVER);
-        }
-        let text = if active { format!("{label}{arrow}") } else { label.to_owned() };
-        let (x, align) = if c.right { (c.r, Align2::RIGHT_CENTER) } else { (c.l, Align2::LEFT_CENTER) };
-        ui.painter_at(cell).text(
-            pos2(x, rect.center().y),
-            align,
-            text,
-            FontId::proportional(13.0),
-            if active { TEXT } else { MUTED },
-        );
-        if let Some(key) = key {
-            if resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
-                if active {
-                    *desc = !*desc;
-                } else {
-                    *sort = key;
-                    *desc = matches!(key, SortKey::Size | SortKey::Modified);
-                }
-            }
-        }
-    }
-    ui.painter()
-        .line_segment([rect.left_bottom(), rect.right_bottom()], Stroke::new(1.0, BORDER));
-}
-
-struct ListState<'a> {
-    selected: &'a mut Option<usize>,
-    scroll_to: &'a mut Option<usize>,
-    scroll_state: &'a mut (f32, f32),
-}
-
-/// Virtualised row list shared by search results and folder listings.
-fn list_ui(
-    ui: &mut egui::Ui,
-    count: usize,
-    lay: Lay,
-    get: &dyn Fn(usize) -> Option<Hit>,
-    st: ListState,
-    pins: &[PathBuf],
-) -> Option<Act> {
-    let mut act: Option<Act> = None;
-    let mut area = ScrollArea::vertical().auto_shrink([false, false]);
-    if let Some(sel) = st.scroll_to.take() {
-        let (off, view) = *st.scroll_state;
-        let top = sel as f32 * ROW_H;
-        if top < off {
-            area = area.vertical_scroll_offset(top);
-        } else if top + ROW_H > off + view {
-            area = area.vertical_scroll_offset(top + ROW_H - view);
-        }
-    }
-    let out = area.show_rows(ui, ROW_H, count, |ui, range| {
-        ui.spacing_mut().item_spacing.y = 0.0;
-        for i in range {
-            let Some(hit) = get(i) else {
-                ui.allocate_space(vec2(ui.available_width(), ROW_H));
-                continue;
-            };
-            let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_H), Sense::click());
-            let selected = *st.selected == Some(i);
-            let fill = if selected {
-                Some(SELECT)
-            } else if resp.hovered() {
-                Some(HOVER)
-            } else if i % 2 == 1 {
-                Some(STRIPE)
-            } else {
-                None
-            };
-            if let Some(f) = fill {
-                ui.painter().rect_filled(rect, 0.0, f);
-            }
-            let cols = columns(rect, lay);
-            let mid = rect.center().y;
-            if hit.is_dir {
-                theme::folder_icon(ui.painter(), pos2(rect.left() + 20.0, mid), theme::FOLDER);
-            } else {
-                theme::file_icon(ui.painter(), pos2(rect.left() + 20.0, mid), theme::FILE);
-            }
-            let muted = if selected { Color32::from_gray(0xc8) } else { MUTED };
-            for (ci, c) in cols.iter().enumerate() {
-                let (text, color) = if ci == 0 { (hit.name.clone(), TEXT) } else { (cell_text(&hit, lay, ci), muted) };
-                if text.is_empty() {
-                    continue;
-                }
-                let clip = ui.painter_at(Rect::from_min_max(
-                    pos2(c.l, rect.top()),
-                    pos2(c.r + if ci == 0 { -4.0 } else { 0.0 }, rect.bottom()),
-                ));
-                let (x, align) = if c.right { (c.r, Align2::RIGHT_CENTER) } else { (c.l, Align2::LEFT_CENTER) };
-                clip.text(pos2(x, mid), align, text, FontId::proportional(if ci == 0 { 13.5 } else { 13.0 }), color);
-            }
-
-            if resp.clicked() || resp.secondary_clicked() {
-                act = Some(Act::Select(i));
-            }
-            if resp.double_clicked() {
-                act = Some(if hit.is_dir { Act::Navigate(PathBuf::from(&hit.path)) } else { Act::Open(hit.path.clone()) });
-            }
-            resp.context_menu(|ui| {
-                if ui.button("Aç").clicked() {
-                    act = Some(if hit.is_dir { Act::Navigate(PathBuf::from(&hit.path)) } else { Act::Open(hit.path.clone()) });
-                    ui.close();
-                }
-                if lay == Lay::Search && ui.button("Konuma git").clicked() {
-                    act = Some(Act::GoTo(hit.path.clone()));
-                    ui.close();
-                }
-                if ui.button("Windows Gezgini'nde göster").clicked() {
-                    act = Some(Act::Reveal(hit.path.clone()));
-                    ui.close();
-                }
-                if hit.is_dir {
-                    let p = PathBuf::from(&hit.path);
-                    if pins.contains(&p) {
-                        if ui.button("Hızlı erişimden kaldır").clicked() {
-                            act = Some(Act::Unpin(p));
-                            ui.close();
-                        }
-                    } else if ui.button("Hızlı erişime sabitle").clicked() {
-                        act = Some(Act::Pin(p));
-                        ui.close();
-                    }
-                }
-                ui.separator();
-                if ui.button("Yolu kopyala").clicked() {
-                    act = Some(Act::Copy(hit.path.clone()));
-                    ui.close();
-                }
-                if ui.button("Adı kopyala").clicked() {
-                    act = Some(Act::Copy(hit.name.clone()));
-                    ui.close();
-                }
-            });
-        }
-    });
-    *st.scroll_state = (out.state.clamped_offset().y, out.inner_rect.height());
-    act
 }
 
 fn framed(ui: &mut egui::Ui, width: f32, focused: bool, content: impl FnOnce(&mut egui::Ui)) {
@@ -462,6 +249,7 @@ impl App {
         spawn_worker(live.clone(), ctx.clone(), worker_rx, worker_tx);
         let (list_tx, list_rx) = channel();
         let (drives_tx, drives_rx) = channel();
+        let (op_tx, op_rx) = channel();
         let mut app = Self {
             live,
             tx,
@@ -500,7 +288,7 @@ impl App {
             show_hidden: false,
             pc_open: true,
             drives_open: true,
-            selected: None,
+            sel: Selection::default(),
             scroll_to: None,
             scroll_state: (0.0, 0.0),
             input_id: Id::unique("fyndr-query"),
@@ -510,6 +298,11 @@ impl App {
             focus_address: false,
             show_help: false,
             notice: None,
+            op_tx,
+            op_rx,
+            ops_running: 0,
+            rename: None,
+            clip_files: false,
         };
         app.load_view(&ctx);
         app
@@ -519,6 +312,13 @@ impl App {
 
     fn searching(&self) -> bool {
         !self.query.trim().is_empty()
+    }
+
+    fn current_folder(&self) -> Option<&Path> {
+        match (&self.view, self.searching()) {
+            (View::Folder(p), false) => Some(p),
+            _ => None,
+        }
     }
 
     fn request_drives(&mut self, ctx: &egui::Context) {
@@ -534,7 +334,7 @@ impl App {
     }
 
     fn load_view(&mut self, ctx: &egui::Context) {
-        self.selected = None;
+        self.sel.clear();
         self.scroll_to = None;
         self.scroll_state = (0.0, 0.0);
         self.notice = None;
@@ -627,6 +427,14 @@ impl App {
         }
     }
 
+    fn selected_hits(&self) -> Vec<Hit> {
+        self.sel.set.iter().filter_map(|&i| self.current_hit(i)).collect()
+    }
+
+    fn selected_paths(&self) -> Vec<PathBuf> {
+        self.selected_hits().into_iter().map(|h| PathBuf::from(h.path)).collect()
+    }
+
     fn activate(&mut self, i: usize, ctx: &egui::Context) {
         if !self.searching() && self.view == View::ThisPc {
             if let Some(d) = self.drives.get(i) {
@@ -644,30 +452,204 @@ impl App {
         }
     }
 
-    fn apply(&mut self, act: Act, ctx: &egui::Context) {
-        match act {
-            Act::Select(i) => self.selected = Some(i),
-            Act::Open(p) => open_path(&p),
-            Act::Navigate(p) => self.navigate(View::Folder(p), ctx),
-            Act::Reveal(p) => reveal(&p),
-            Act::Copy(t) => ctx.copy_text(t),
-            Act::GoTo(p) => {
-                let parent = std::path::Path::new(&p).parent().map(|x| x.to_path_buf());
-                if let Some(parent) = parent {
-                    self.navigate(View::Folder(parent), ctx);
-                    self.pending_select = Some(p);
+    // ------------------------------------------------------------- file operations
+
+    fn menu_ctx(&self, lay: Lay) -> MenuCtx {
+        let hits = if self.sel.set.len() == 1 { self.selected_hits() } else { Vec::new() };
+        let single = hits.first();
+        MenuCtx {
+            lay,
+            count: self.sel.set.len(),
+            single_is_dir: single.is_some_and(|h| h.is_dir),
+            single_pinned: single.is_some_and(|h| self.pins.contains(&PathBuf::from(&h.path))),
+            can_paste: self.clip_files && self.current_folder().is_some(),
+            show_hidden: self.show_hidden,
+        }
+    }
+
+    fn run_op(&mut self, op: Op, from: Vec<PathBuf>, to: Option<PathBuf>, clear_clip: bool, ctx: &egui::Context) {
+        if from.is_empty() {
+            return;
+        }
+        self.ops_running += 1;
+        let (tx, ctx) = (self.op_tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let r = shell::file_op(op, &from, to.as_deref());
+            if r.is_ok() && clear_clip {
+                shell::clipboard_clear();
+            }
+            let _ = tx.send(r);
+            ctx.request_repaint();
+        });
+    }
+
+    fn copy_or_cut(&mut self, cut: bool) {
+        let paths = self.selected_paths();
+        if paths.is_empty() {
+            return;
+        }
+        match shell::clipboard_set(&paths, cut) {
+            Ok(()) => {
+                let n = paths.len();
+                self.notice = Some(format!("{n} öğe {}", if cut { "kesildi" } else { "kopyalandı" }));
+            }
+            Err(e) => self.notice = Some(e),
+        }
+    }
+
+    fn paste(&mut self, ctx: &egui::Context) {
+        let Some(dest) = self.current_folder().map(Path::to_path_buf) else {
+            self.notice = Some("Yapıştırmak için bir klasör aç".into());
+            return;
+        };
+        let (files, cut) = shell::clipboard_get();
+        if files.is_empty() {
+            return;
+        }
+        let op = if cut { Op::Move } else { Op::Copy };
+        self.run_op(op, files, Some(dest), cut, ctx);
+    }
+
+    fn delete(&mut self, permanent: bool, ctx: &egui::Context) {
+        let paths = self.selected_paths();
+        self.run_op(if permanent { Op::Delete } else { Op::Recycle }, paths, None, false, ctx);
+    }
+
+    fn start_rename(&mut self) {
+        if let Some(h) = self.selected_hits().first().filter(|_| self.sel.set.len() == 1) {
+            self.rename = Some(RenameState {
+                path: PathBuf::from(&h.path),
+                text: h.name.clone(),
+                fresh: true,
+                error: None,
+            });
+        }
+    }
+
+    fn new_item(&mut self, folder: bool, ctx: &egui::Context) {
+        let Some(dir) = self.current_folder().map(Path::to_path_buf) else {
+            return;
+        };
+        let created = if folder {
+            let p = unique_name(&dir, "Yeni klasör", "");
+            std::fs::create_dir(&p).map(|_| p)
+        } else {
+            let p = unique_name(&dir, "Yeni metin belgesi", "txt");
+            std::fs::File::create_new(&p).map(|_| p)
+        };
+        match created {
+            Ok(p) => {
+                self.load_view(ctx);
+                self.pending_select = Some(p.clone());
+                self.rename = Some(RenameState {
+                    text: p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+                    path: p,
+                    fresh: true,
+                    error: None,
+                });
+            }
+            Err(e) => self.notice = Some(format!("Oluşturulamadı: {e}")),
+        }
+    }
+
+    fn properties(&mut self, path: &Path) {
+        if let Err(e) = shell::properties(path) {
+            self.notice = Some(e);
+        }
+    }
+
+    fn menu_cmd(&mut self, cmd: MenuCmd, ctx: &egui::Context) {
+        let hits = self.selected_hits();
+        match cmd {
+            MenuCmd::Open => {
+                if hits.len() == 1 && hits[0].is_dir {
+                    self.navigate(View::Folder(PathBuf::from(&hits[0].path)), ctx);
+                } else {
+                    for h in hits.iter().take(20) {
+                        open_path(&h.path);
+                    }
                 }
             }
-            Act::Pin(p) => {
-                if !self.pins.contains(&p) {
-                    self.pins.push(p);
-                    explorer::save_pins(&self.pins);
+            MenuCmd::OpenWith => {
+                if let Some(h) = hits.first() {
+                    shell::open_with(Path::new(&h.path));
                 }
             }
-            Act::Unpin(p) => {
-                self.pins.retain(|x| x != &p);
+            MenuCmd::Reveal => {
+                if let Some(h) = hits.first() {
+                    reveal(&h.path);
+                }
+            }
+            MenuCmd::GoTo => {
+                if let Some(h) = hits.first() {
+                    if let Some(parent) = Path::new(&h.path).parent() {
+                        let parent = parent.to_path_buf();
+                        self.navigate(View::Folder(parent), ctx);
+                        self.pending_select = Some(PathBuf::from(&h.path));
+                    }
+                }
+            }
+            MenuCmd::Cut => self.copy_or_cut(true),
+            MenuCmd::CopyFiles => self.copy_or_cut(false),
+            MenuCmd::Paste => self.paste(ctx),
+            MenuCmd::Recycle => self.delete(false, ctx),
+            MenuCmd::Rename => self.start_rename(),
+            MenuCmd::NewFolder => self.new_item(true, ctx),
+            MenuCmd::NewFile => self.new_item(false, ctx),
+            MenuCmd::Properties => {
+                if hits.len() == 1 {
+                    let p = PathBuf::from(&hits[0].path);
+                    self.properties(&p);
+                } else if let Some(dir) = self.current_folder().map(Path::to_path_buf) {
+                    self.properties(&dir);
+                }
+            }
+            MenuCmd::CopyPath => {
+                let t = hits.iter().map(|h| h.path.clone()).collect::<Vec<_>>().join("\r\n");
+                ctx.copy_text(t);
+            }
+            MenuCmd::CopyName => {
+                let t = hits.iter().map(|h| h.name.clone()).collect::<Vec<_>>().join("\r\n");
+                ctx.copy_text(t);
+            }
+            MenuCmd::Pin => {
+                for h in hits.iter().filter(|h| h.is_dir) {
+                    let p = PathBuf::from(&h.path);
+                    if !self.pins.contains(&p) {
+                        self.pins.push(p);
+                    }
+                }
                 explorer::save_pins(&self.pins);
             }
+            MenuCmd::Unpin => {
+                let drop: Vec<PathBuf> = hits.iter().map(|h| PathBuf::from(&h.path)).collect();
+                self.pins.retain(|p| !drop.contains(p));
+                explorer::save_pins(&self.pins);
+            }
+            MenuCmd::Refresh => self.load_view(ctx),
+            MenuCmd::ToggleHidden => self.show_hidden = !self.show_hidden,
+        }
+    }
+
+    fn apply(&mut self, act: Act, ctx: &egui::Context) {
+        match act {
+            Act::Click(i, m) => {
+                if m.shift {
+                    self.sel.extend_to(i);
+                } else if m.command {
+                    self.sel.toggle(i);
+                } else {
+                    self.sel.single(i);
+                }
+            }
+            Act::RightClick(i) => {
+                if !self.sel.contains(i) {
+                    self.sel.single(i);
+                }
+            }
+            Act::Activate(i) => self.activate(i, ctx),
+            Act::ClearSelection => self.sel.clear(),
+            Act::Menu(c) => self.menu_cmd(c, ctx),
         }
     }
 
@@ -705,9 +687,7 @@ impl App {
             }
             match resp.out {
                 Ok((total, refs)) => {
-                    if self.selected.is_some_and(|s| s >= refs.len()) {
-                        self.selected = None;
-                    }
+                    self.sel.set.retain(|&i| i < refs.len());
                     self.results = Some(Results { total, refs, elapsed: resp.elapsed });
                     self.error = None;
                 }
@@ -726,6 +706,17 @@ impl App {
             self.drives_at = Instant::now();
             self.drives_pending = false;
         }
+        while let Ok(r) = self.op_rx.try_recv() {
+            self.ops_running = self.ops_running.saturating_sub(1);
+            if let Err(e) = r {
+                self.notice = Some(e);
+            }
+            if self.ops_running == 0 {
+                let keep = self.notice.clone();
+                self.load_view(ctx);
+                self.notice = keep;
+            }
+        }
         if self.view == View::ThisPc && !self.searching() {
             if self.drives_at.elapsed() >= Duration::from_secs(5) {
                 self.request_drives(ctx);
@@ -736,11 +727,15 @@ impl App {
         let key = (self.sort, self.desc, self.show_hidden);
         if let Some(l) = &self.listing {
             if key != self.rows_key {
+                self.sel.clear();
                 self.rows = explorer::sorted_rows(l, self.sort, self.desc, self.show_hidden);
                 self.rows_key = key;
                 if let Some(p) = self.pending_select.take() {
-                    self.selected = self.rows.iter().position(|h| h.path == p);
-                    self.scroll_to = self.selected;
+                    let target = p.to_string_lossy().to_lowercase();
+                    if let Some(i) = self.rows.iter().position(|h| h.path.to_lowercase() == target) {
+                        self.sel.single(i);
+                        self.scroll_to = Some(i);
+                    }
                 }
             }
         }
@@ -756,7 +751,7 @@ impl App {
             let stale = generation != self.sent_gen;
             if changed || (stale && self.last_dispatch.elapsed() >= Duration::from_millis(300)) {
                 if changed {
-                    self.selected = None;
+                    self.sel.clear();
                 }
                 let mut query = sig.0.clone();
                 match self.kind {
@@ -798,9 +793,14 @@ impl App {
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
-        let typing = ctx.memory(|m| m.has_focus(self.input_id) || m.has_focus(self.addr_id));
+        let typing = self.rename.is_some()
+            || ctx.memory(|m| m.has_focus(self.input_id) || m.has_focus(self.addr_id));
         let addr_focus = ctx.memory(|m| m.has_focus(self.addr_id));
 
+        // Mouse side buttons behave like Explorer.
+        let (m_back, m_fwd) = ctx.input(|i| {
+            (i.pointer.button_pressed(PointerButton::Extra1), i.pointer.button_pressed(PointerButton::Extra2))
+        });
         let (back, fwd, up, f5, ctrl_l, ctrl_f) = ctx.input_mut(|i| {
             (
                 i.consume_key(Modifiers::ALT, Key::ArrowLeft),
@@ -811,10 +811,10 @@ impl App {
                 i.consume_key(Modifiers::CTRL, Key::F),
             )
         });
-        if back {
+        if back || m_back {
             self.go_back(ctx);
         }
-        if fwd {
+        if fwd || m_fwd {
             self.go_forward(ctx);
         }
         if up {
@@ -829,25 +829,80 @@ impl App {
         if ctrl_f {
             self.focus_input = true;
         }
+        if self.rename.is_some() {
+            return;
+        }
         if !typing && !self.searching() && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Backspace)) {
             self.go_up(ctx);
+        }
+
+        if !typing {
+            let (copy, cut, paste) = ctx.input(|i| {
+                (
+                    i.events.iter().any(|e| matches!(e, Event::Copy)),
+                    i.events.iter().any(|e| matches!(e, Event::Cut)),
+                    i.events.iter().any(|e| matches!(e, Event::Paste(_))),
+                )
+            });
+            let on_files = !self.sel.set.is_empty() && !(self.view == View::ThisPc && !self.searching());
+            if copy && on_files {
+                self.copy_or_cut(false);
+            }
+            if cut && on_files {
+                self.copy_or_cut(true);
+            }
+            if paste {
+                self.paste(ctx);
+            }
+            let (del, shift_del, f2, props, new_folder, all) = ctx.input_mut(|i| {
+                (
+                    i.consume_key(Modifiers::NONE, Key::Delete),
+                    i.consume_key(Modifiers::SHIFT, Key::Delete),
+                    i.consume_key(Modifiers::NONE, Key::F2),
+                    i.consume_key(Modifiers::ALT, Key::Enter),
+                    i.consume_key(Modifiers::CTRL | Modifiers::SHIFT, Key::N),
+                    i.consume_key(Modifiers::CTRL, Key::A),
+                )
+            });
+            if on_files && (del || shift_del) {
+                self.delete(shift_del, ctx);
+            }
+            if f2 && on_files {
+                self.start_rename();
+            }
+            if props {
+                if self.sel.set.len() == 1 {
+                    self.menu_cmd(MenuCmd::Properties, ctx);
+                } else if let Some(dir) = self.current_folder().map(Path::to_path_buf) {
+                    self.properties(&dir);
+                }
+            }
+            if new_folder {
+                self.new_item(true, ctx);
+            }
+            if all {
+                let n = self.row_count();
+                self.sel.all(n);
+            }
         }
 
         let len = self.row_count();
         if len > 0 && !addr_focus {
             let page = ((self.scroll_state.1 / ROW_H) as usize).max(1);
-            let (down, upk, pgdn, pgup, home, end) = ctx.input_mut(|i| {
+            let (down, upk, pgdn, pgup, home, end, shift) = ctx.input_mut(|i| {
                 let n = Modifiers::NONE;
+                let s = Modifiers::SHIFT;
                 (
-                    i.consume_key(n, Key::ArrowDown),
-                    i.consume_key(n, Key::ArrowUp),
+                    i.consume_key(n, Key::ArrowDown) || i.consume_key(s, Key::ArrowDown),
+                    i.consume_key(n, Key::ArrowUp) || i.consume_key(s, Key::ArrowUp),
                     i.consume_key(n, Key::PageDown),
                     i.consume_key(n, Key::PageUp),
                     i.consume_key(Modifiers::CTRL, Key::Home),
                     i.consume_key(Modifiers::CTRL, Key::End),
+                    i.modifiers.shift,
                 )
             });
-            let cur = self.selected;
+            let cur = self.sel.focus;
             let next = if down {
                 Some(cur.map_or(0, |s| (s + 1).min(len - 1)))
             } else if upk {
@@ -863,9 +918,13 @@ impl App {
             } else {
                 None
             };
-            if next.is_some() {
-                self.selected = next;
-                self.scroll_to = next;
+            if let Some(n) = next {
+                if shift && self.sel.focus.is_some() {
+                    self.sel.extend_to(n);
+                } else {
+                    self.sel.single(n);
+                }
+                self.scroll_to = Some(n);
             }
         }
 
@@ -877,11 +936,17 @@ impl App {
                 self.focus_input = true;
             } else if addr_focus {
                 self.address = self.view.label();
+            } else {
+                self.sel.clear();
             }
         }
-        if !typing && ctx.input(|i| i.key_pressed(Key::Enter)) {
-            if let Some(i) = self.selected {
-                self.activate(i, ctx);
+        if !typing && ctx.input(|i| i.key_pressed(Key::Enter)) && !self.sel.set.is_empty() {
+            if self.sel.set.len() == 1 {
+                if let Some(i) = self.sel.first() {
+                    self.activate(i, ctx);
+                }
+            } else {
+                self.menu_cmd(MenuCmd::Open, ctx);
             }
         }
     }
@@ -889,8 +954,18 @@ impl App {
     // ------------------------------------------------------------------ UI
 
     fn menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let in_folder = self.current_folder().is_some();
         MenuBar::new().ui(ui, |ui| {
             ui.menu_button("Dosya", |ui| {
+                if ui.add_enabled(in_folder, egui::Button::new("Yeni klasör").shortcut_text("Ctrl+Shift+N")).clicked() {
+                    self.new_item(true, ctx);
+                    ui.close();
+                }
+                if ui.add_enabled(in_folder, egui::Button::new("Yeni metin belgesi")).clicked() {
+                    self.new_item(false, ctx);
+                    ui.close();
+                }
+                ui.separator();
                 if ui.button("Dizini yeniden tara").clicked() {
                     self.rescan();
                     ui.close();
@@ -902,6 +977,34 @@ impl App {
                 ui.separator();
                 if ui.button("Çıkış").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("Düzen", |ui| {
+                let has = !self.sel.set.is_empty() && self.view != View::ThisPc;
+                if ui.add_enabled(has, egui::Button::new("Kes").shortcut_text("Ctrl+X")).clicked() {
+                    self.copy_or_cut(true);
+                    ui.close();
+                }
+                if ui.add_enabled(has, egui::Button::new("Kopyala").shortcut_text("Ctrl+C")).clicked() {
+                    self.copy_or_cut(false);
+                    ui.close();
+                }
+                if ui.add_enabled(self.clip_files && in_folder, egui::Button::new("Yapıştır").shortcut_text("Ctrl+V")).clicked() {
+                    self.paste(ctx);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add_enabled(has, egui::Button::new("Sil").shortcut_text("Del")).clicked() {
+                    self.delete(false, ctx);
+                    ui.close();
+                }
+                if ui.add_enabled(self.sel.set.len() == 1, egui::Button::new("Yeniden adlandır").shortcut_text("F2")).clicked() {
+                    self.start_rename();
+                    ui.close();
+                }
+                if ui.add_enabled(self.sel.set.len() == 1 || in_folder, egui::Button::new("Özellikler").shortcut_text("Alt+Enter")).clicked() {
+                    self.menu_cmd(MenuCmd::Properties, ctx);
+                    ui.close();
                 }
             });
             ui.menu_button("Görünüm", |ui| {
@@ -921,7 +1024,7 @@ impl App {
                 ui.radio_value(&mut self.kind, Kind::Dirs, "Yalnızca klasörler");
             });
             ui.menu_button("Yardım", |ui| {
-                if ui.button("Sorgu sözdizimi").clicked() {
+                if ui.button("Sorgu sözdizimi ve kısayollar").clicked() {
                     self.show_help = true;
                     ui.close();
                 }
@@ -995,11 +1098,11 @@ impl App {
                     self.focus_input = false;
                 }
                 if resp.lost_focus() && ctx.input(|i| i.key_pressed(Key::Enter)) {
-                    match self.selected {
+                    match self.sel.focus {
                         Some(i) => self.activate(i, ctx),
                         None => {
                             if self.row_count() > 0 {
-                                self.selected = Some(0);
+                                self.sel.single(0);
                                 self.scroll_to = Some(0);
                             }
                         }
@@ -1046,9 +1149,25 @@ impl App {
             for (i, (label, path)) in self.known.iter().enumerate() {
                 let active = self.view == View::Folder(path.clone());
                 let tint = tints[i % tints.len()];
-                if side_row(ui, label, active, 0.0, |p, c| theme::folder_icon(p, c, tint)).clicked() {
+                let resp = side_row(ui, label, active, 0.0, |p, c| theme::folder_icon(p, c, tint));
+                if resp.clicked() {
                     go = Some(View::Folder(path.clone()));
                 }
+                let target = path.to_string_lossy().into_owned();
+                resp.context_menu(|ui| {
+                    if ui.button("Aç").clicked() {
+                        go = Some(View::Folder(path.clone()));
+                        ui.close();
+                    }
+                    if ui.button("Windows Gezgini'nde aç").clicked() {
+                        open_path(&target);
+                        ui.close();
+                    }
+                    if ui.button("Özellikler").clicked() {
+                        let _ = shell::properties(path);
+                        ui.close();
+                    }
+                });
             }
             for path in &self.pins {
                 if self.known.iter().any(|(_, k)| k == path) {
@@ -1066,6 +1185,10 @@ impl App {
                 resp.context_menu(|ui| {
                     if ui.button("Hızlı erişimden kaldır").clicked() {
                         unpin = Some(path.clone());
+                        ui.close();
+                    }
+                    if ui.button("Özellikler").clicked() {
+                        let _ = shell::properties(path);
                         ui.close();
                     }
                 });
@@ -1097,11 +1220,22 @@ impl App {
                     if resp.clicked() {
                         go = Some(View::Folder(d.root.clone()));
                     }
+                    resp.context_menu(|ui| {
+                        if ui.button("Aç").clicked() {
+                            go = Some(View::Folder(d.root.clone()));
+                            ui.close();
+                        }
+                        if ui.button("Özellikler").clicked() {
+                            let _ = shell::properties(&d.root);
+                            ui.close();
+                        }
+                    });
                 }
             }
         });
         if let Some(p) = unpin {
-            self.apply(Act::Unpin(p), ctx);
+            self.pins.retain(|x| x != &p);
+            explorer::save_pins(&self.pins);
         }
         if let Some(v) = go {
             self.navigate(v, ctx);
@@ -1109,7 +1243,14 @@ impl App {
     }
 
     fn thispc(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let mut act: Option<Act> = None;
+        enum D {
+            Select(usize),
+            Open(PathBuf),
+            Explorer(PathBuf),
+            Props(PathBuf),
+            CopyPath(PathBuf),
+        }
+        let mut act: Option<D> = None;
         ui.add_space(10.0);
         let (rect, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
         theme::chevron(ui.painter(), pos2(rect.left() + 22.0, rect.center().y), self.drives_open, MUTED);
@@ -1143,7 +1284,7 @@ impl App {
                         ui.spacing_mut().item_spacing = vec2(10.0, 10.0);
                         for (i, d) in self.drives.iter().enumerate() {
                             let (rect, resp) = ui.allocate_exact_size(vec2(300.0, 78.0), Sense::click());
-                            let selected = self.selected == Some(i);
+                            let selected = self.sel.contains(i);
                             if selected {
                                 ui.painter().rect(rect, 6.0, SELECT, Stroke::new(1.0, ACCENT), egui::StrokeKind::Inside);
                             } else if resp.hovered() {
@@ -1168,22 +1309,27 @@ impl App {
                                 );
                             }
                             if resp.clicked() || resp.secondary_clicked() {
-                                act = Some(Act::Select(i));
+                                act = Some(D::Select(i));
                             }
                             if resp.double_clicked() {
-                                act = Some(Act::Navigate(d.root.clone()));
+                                act = Some(D::Open(d.root.clone()));
                             }
                             resp.context_menu(|ui| {
                                 if ui.button("Aç").clicked() {
-                                    act = Some(Act::Navigate(d.root.clone()));
+                                    act = Some(D::Open(d.root.clone()));
                                     ui.close();
                                 }
-                                if ui.button("Windows Gezgini'nde göster").clicked() {
-                                    act = Some(Act::Open(d.root.to_string_lossy().into_owned()));
+                                if ui.button("Windows Gezgini'nde aç").clicked() {
+                                    act = Some(D::Explorer(d.root.clone()));
                                     ui.close();
                                 }
                                 if ui.button("Yolu kopyala").clicked() {
-                                    act = Some(Act::Copy(d.root.to_string_lossy().into_owned()));
+                                    act = Some(D::CopyPath(d.root.clone()));
+                                    ui.close();
+                                }
+                                ui.separator();
+                                if ui.button("Özellikler").clicked() {
+                                    act = Some(D::Props(d.root.clone()));
                                     ui.close();
                                 }
                             });
@@ -1192,14 +1338,20 @@ impl App {
                 });
             });
         }
-        if let Some(a) = act {
-            self.apply(a, ctx);
+        match act {
+            Some(D::Select(i)) => self.sel.single(i),
+            Some(D::Open(p)) => self.navigate(View::Folder(p), ctx),
+            Some(D::Explorer(p)) => open_path(&p.to_string_lossy()),
+            Some(D::Props(p)) => self.properties(&p),
+            Some(D::CopyPath(p)) => ctx.copy_text(p.to_string_lossy().into_owned()),
+            None => {}
         }
     }
 
     fn central(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         if self.searching() {
             draw_header(ui, Lay::Search, &mut self.sort, &mut self.desc);
+            let mc = self.menu_ctx(Lay::Search);
             let live = self.live.clone();
             let db = live.read();
             let Some(results) = self.results.as_ref() else { return };
@@ -1211,11 +1363,16 @@ impl App {
             let get = |i: usize| results.refs.get(i).and_then(|r| db.hit(*r));
             let act = list_ui(
                 ui,
-                results.refs.len(),
-                Lay::Search,
+                ListArgs {
+                    count: results.refs.len(),
+                    lay: Lay::Search,
+                    sel: &self.sel,
+                    scroll_to: &mut self.scroll_to,
+                    scroll_state: &mut self.scroll_state,
+                    mc: &mc,
+                    background_menu: false,
+                },
                 &get,
-                ListState { selected: &mut self.selected, scroll_to: &mut self.scroll_to, scroll_state: &mut self.scroll_state },
-                &self.pins,
             );
             drop(db);
             if let Some(a) = act {
@@ -1239,21 +1396,27 @@ impl App {
                     return;
                 }
                 draw_header(ui, Lay::Folder, &mut self.sort, &mut self.desc);
-                if self.rows.is_empty() {
-                    ui.add_space(30.0);
-                    ui.vertical_centered(|ui| ui.label(RichText::new("Bu klasör boş.").size(14.0).color(MUTED)));
-                    return;
-                }
+                self.clip_files = shell::clipboard_get_has_files();
+                let mc = self.menu_ctx(Lay::Folder);
                 let rows = &self.rows;
                 let get = |i: usize| rows.get(i).cloned();
                 let act = list_ui(
                     ui,
-                    rows.len(),
-                    Lay::Folder,
+                    ListArgs {
+                        count: rows.len(),
+                        lay: Lay::Folder,
+                        sel: &self.sel,
+                        scroll_to: &mut self.scroll_to,
+                        scroll_state: &mut self.scroll_state,
+                        mc: &mc,
+                        background_menu: true,
+                    },
                     &get,
-                    ListState { selected: &mut self.selected, scroll_to: &mut self.scroll_to, scroll_state: &mut self.scroll_state },
-                    &self.pins,
                 );
+                if self.rows.is_empty() {
+                    ui.add_space(30.0);
+                    ui.vertical_centered(|ui| ui.label(RichText::new("Bu klasör boş.").size(14.0).color(MUTED)));
+                }
                 if let Some(a) = act {
                     self.apply(a, ctx);
                 }
@@ -1264,7 +1427,7 @@ impl App {
     fn status_bar(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let muted = |t: String| RichText::new(t).size(12.5).color(MUTED);
-            let left = if self.searching() {
+            let mut left = if self.searching() {
                 match &self.results {
                     Some(r) => {
                         let mut s = format!("{} nesne", fmt_num(r.total));
@@ -1278,12 +1441,21 @@ impl App {
             } else {
                 format!("{} öğe", fmt_num(self.row_count()))
             };
+            let n = self.sel.set.len();
+            if n > 1 || (n == 1 && self.view != View::ThisPc) {
+                let hits = if n <= 2000 { self.selected_hits() } else { Vec::new() };
+                let bytes: u64 = hits.iter().filter(|h| !h.is_dir).map(|h| h.size).sum();
+                left.push_str(&format!(" · {n} öğe seçildi"));
+                if bytes > 0 {
+                    left.push_str(&format!(" · {}", fmt_size(bytes)));
+                }
+            }
             ui.label(muted(left));
-            if let Some(i) = self.selected {
+            if n == 1 {
                 let detail = if !self.searching() && self.view == View::ThisPc {
-                    self.drives.get(i).map(|d| d.root.to_string_lossy().into_owned())
+                    self.sel.first().and_then(|i| self.drives.get(i)).map(|d| d.root.to_string_lossy().into_owned())
                 } else {
-                    self.current_hit(i).map(|h| h.path)
+                    self.sel.first().and_then(|i| self.current_hit(i)).map(|h| h.path)
                 };
                 if let Some(d) = detail {
                     ui.label(muted("·".into()));
@@ -1291,7 +1463,9 @@ impl App {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.live.is_scanning() {
+                if self.ops_running > 0 {
+                    ui.label(RichText::new("İşlem sürüyor…").size(12.5).color(ACCENT));
+                } else if self.live.is_scanning() {
                     ui.label(
                         RichText::new(format!("Dizinleniyor… {}", fmt_num(self.live.scanned() as usize)))
                             .size(12.5)
@@ -1307,6 +1481,80 @@ impl App {
                 }
             });
         });
+    }
+
+    fn rename_dialog(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.rename.as_mut() else { return };
+        let mut confirm = false;
+        let mut cancel = false;
+        egui::Window::new("Yeniden adlandır")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                let id = Id::unique("rename-field");
+                let te = ui.add(TextEdit::singleline(&mut r.text).id(id).desired_width(340.0));
+                if r.fresh {
+                    te.request_focus();
+                    // Select the base name, not the extension, like Explorer.
+                    let stem = if r.path.is_dir() {
+                        r.text.chars().count()
+                    } else {
+                        Path::new(&r.text).file_stem().map_or(r.text.chars().count(), |s| s.to_string_lossy().chars().count())
+                    };
+                    let mut state = egui::text_edit::TextEditState::load(ctx, id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(0),
+                        egui::text::CCursor::new(stem),
+                    )));
+                    state.store(ctx, id);
+                    r.fresh = false;
+                }
+                if te.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    confirm = true;
+                }
+                if let Some(e) = &r.error {
+                    ui.label(RichText::new(e).size(12.5).color(ERROR));
+                }
+                ui.horizontal(|ui| {
+                    if ui.button("Tamam").clicked() {
+                        confirm = true;
+                    }
+                    if ui.button("İptal").clicked() {
+                        cancel = true;
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            cancel = true;
+        }
+        if cancel {
+            self.rename = None;
+            return;
+        }
+        if !confirm {
+            return;
+        }
+        let Some(r) = self.rename.as_mut() else { return };
+        let name = r.text.trim().to_owned();
+        if let Err(e) = valid_file_name(&name) {
+            r.error = Some(e.into());
+            return;
+        }
+        let Some(parent) = r.path.parent().map(Path::to_path_buf) else { return };
+        let target = parent.join(&name);
+        if target != r.path && target.exists() && !target.to_string_lossy().eq_ignore_ascii_case(&r.path.to_string_lossy()) {
+            r.error = Some("Bu adda bir öğe zaten var".into());
+            return;
+        }
+        match std::fs::rename(&r.path, &target) {
+            Ok(()) => {
+                self.rename = None;
+                self.load_view(ctx);
+                self.pending_select = Some(target);
+            }
+            Err(e) => r.error = Some(format!("Yeniden adlandırılamadı: {e}")),
+        }
     }
 }
 
@@ -1335,9 +1583,11 @@ impl eframe::App for App {
             .frame(Frame::new().fill(theme::BG))
             .show(ui, |ui| self.central(ui, &ctx));
 
+        self.rename_dialog(&ctx);
+
         if self.show_help {
             let mut open = true;
-            egui::Window::new("Sorgu sözdizimi")
+            egui::Window::new("Sorgu sözdizimi ve kısayollar")
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(false)
@@ -1353,8 +1603,23 @@ impl eframe::App for App {
     }
 }
 
+/// `fyndr-gui --background`: no window; builds/refreshes the index and keeps it current.
+/// Registered as the logon startup entry so CLI and AI-agent searches stay fresh.
+fn run_background(live: Live) -> ! {
+    if live.read().shards.is_empty() {
+        let _ = live.index(None, None);
+    }
+    live.watch();
+    loop {
+        std::thread::sleep(Duration::from_secs(3600));
+    }
+}
+
 fn main() -> eframe::Result<()> {
     let live = Live::open(paths::index_path());
+    if std::env::args().any(|a| a == "--background") {
+        run_background(live);
+    }
     // The saved index serves searches immediately; a fresh scan on every launch replaces it root by root.
     let had_index = !live.read().shards.is_empty();
     if had_index {

@@ -6,7 +6,7 @@ Instant file and folder name search for people and AI agents. One parallel index
 
 | Binary | What it is |
 |---|---|
-| `fyndr-gui` | Desktop app. With an empty search box it is a file manager (drives with usage bars, quick-access folders, address bar, back/forward/up, hidden-file toggle, pinned folders); typing searches the whole index instantly (sortable columns, context menu, keyboard navigation). The index is rescanned on every launch. |
+| `fyndr-gui` | Desktop app. With an empty search box it is a file manager: drives with usage bars, quick access, address bar, back/forward/up (also mouse side buttons), multi-select, cut/copy/paste shared with Windows Explorer, recycle-bin delete, rename, new folder/file, native Properties dialog, "Open with", hidden-file toggle, pinned folders. Typing searches the whole index instantly (sortable columns, scoped search). The index is rescanned on every launch. |
 | `fyndr` | CLI with JSON/NDJSON output designed for scripts and agents. |
 | `fyndr mcp` | MCP server (stdio) so Claude Code, Codex, omp, Cursor etc. can search your disks without walking them. |
 
@@ -23,7 +23,7 @@ Download **Fyndr-Setup.exe** from the [latest release](https://github.com/ironba
 - installs to `%LOCALAPPDATA%\Programs\Fyndr`
 - adds `fyndr` to your user `PATH` (open a new terminal afterwards)
 - creates Desktop and Start Menu shortcuts for the GUI
-- starts a hidden background watcher at logon that builds and refreshes the index
+- adds a logon startup entry named "Fyndr" (`fyndr-gui.exe --background`, no window) that keeps the index fresh; install with `-NoAutostart` or switch it off in Windows "Startup apps"
 - installs the AI-agent skill (see below) for agents whose skills folder exists (`~/.omp/agent`, `~/.agents`, `~/.claude`)
 
 Uninstall from Windows "Installed apps", or run `%LOCALAPPDATA%\Programs\Fyndr\uninstall.ps1`.
