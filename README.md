@@ -14,6 +14,20 @@ entries finish in milliseconds.
 
 > Fyndr indexes **names and metadata** (size, modified time), not file contents. Pair it with `rg` for content.
 
+## Install (Windows)
+
+Download **Fyndr-Setup.exe** from the [latest release](https://github.com/ironbabatekkral/fyndr/releases/latest) and run it. No admin rights needed. It:
+
+- installs to `%LOCALAPPDATA%\Programs\Fyndr`
+- adds `fyndr` to your user `PATH` (open a new terminal afterwards)
+- creates Desktop and Start Menu shortcuts for the GUI
+- starts a hidden background watcher at logon that builds and refreshes the index
+- installs the AI-agent skill (see below) for agents whose skills folder exists (`~/.omp/agent`, `~/.agents`, `~/.claude`)
+
+Uninstall from Windows "Installed apps", or run `%LOCALAPPDATA%\Programs\Fyndr\uninstall.ps1`.
+A portable `fyndr-windows-x64.zip` is also attached to each release.
+To build the installer yourself: `cargo build --release` then `powershell -File installer\build-setup.ps1`.
+
 ## Build
 
 ```powershell
@@ -57,7 +71,21 @@ Space-separated terms, all must match.
 | `path:projects` | substring of the full path |
 | `regex:^v\d+` | regex on the name (`-r` makes every term a regex) |
 
-## Use it from AI agents (MCP)
+## Use it from AI agents
+
+**CLI skill (recommended).** [`skills/fyndr/SKILL.md`](skills/fyndr/SKILL.md) teaches an agent when and how to call
+`fyndr search` (query syntax, output formats, shell-quoting gotchas, recipes). The installer copies it into the skills
+folders it finds. To make an agent prefer it, add to its global instructions (e.g. `AGENTS.md`):
+
+```markdown
+## File search
+To find files or folders by name/extension/path/size/date, use `fyndr search "<query>" --format paths` (run `fyndr syntax` for the
+query language) instead of recursive Get-ChildItem / dir /s / find. Use `rg` only for file contents.
+```
+
+`fyndr syntax` prints the query language, `fyndr status` shows the index state.
+
+**MCP server (optional).**
 
 ```powershell
 claude mcp add fyndr -- C:\path\to\fyndr.exe mcp

@@ -2,15 +2,11 @@
 
 use crate::output::result_json;
 use anyhow::Result;
+use fyndr_core::query::SYNTAX;
 use fyndr_core::{Live, Query, QueryOpts, SearchOpts, SortKey, paths};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
-const SYNTAX: &str = "Query syntax: space-separated terms, all must match. \
-`foo` name contains foo (case-insensitive); `*.rs` / `te?t*` wildcards match the whole name; \
-a term containing \\ or / matches the full path; `!term` negates; `ext:rs;toml`; \
-`size:>10mb` `size:1kb..5mb`; `dm:2024-05-01` `dm:>2024-01-01` `dm:7d` (modified in last 7 days) `dm:<30d` (older); \
-`file:` / `folder:` restrict kind; `path:text` path substring; `regex:^v\\d+` regex on name; \"quoted phrase\".";
 
 fn tools() -> Value {
     json!([

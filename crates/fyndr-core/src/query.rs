@@ -31,6 +31,23 @@ impl fmt::Display for QueryError {
 
 impl std::error::Error for QueryError {}
 
+/// Human/agent readable summary of the query language (used by `fyndr syntax` and the MCP tool description).
+pub const SYNTAX: &str = "\
+Query syntax: space-separated terms, ALL must match (AND). Matches file/folder NAMES, not contents.
+  foo              name contains foo (case-insensitive)
+  \"two words\"      quoted phrase
+  *.rs  te?t*      wildcards, matched against the whole name
+  src\\main         a term containing \\ or / matches the full path
+  !term            negate any term
+  ext:rs;toml      extension list
+  size:>10mb       size:<=1kb  size:1mb..5mb   (units b kb mb gb tb)
+  dm:2024-05-01    dm:>2024-01-01  dm:<2023-06-30  (date modified)
+  dm:7d            modified in the last 7 days (also 12h, 2w); dm:<30d = older than 30 days
+  file:  folder:   restrict to files / folders
+  path:text        substring of the full path
+  regex:^v\\d+      regular expression on the name
+Examples: `ext:pdf dm:30d`, `folder: node_modules`, `*.log size:>100mb`, `path:projects !ext:tmp`";
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct QueryOpts {
     pub case_sensitive: bool,

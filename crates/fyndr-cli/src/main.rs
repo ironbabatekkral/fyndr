@@ -38,6 +38,8 @@ enum Cmd {
     },
     /// Keep the index up to date in the foreground.
     Watch,
+    /// Print the query syntax (useful for AI agents).
+    Syntax,
     /// Run an MCP server on stdio so AI agents can search.
     Mcp,
 }
@@ -100,6 +102,10 @@ fn run() -> Result<()> {
         Cmd::Search(a) => cmd_search(a),
         Cmd::Status { json } => cmd_status(json),
         Cmd::Watch => cmd_watch(),
+        Cmd::Syntax => {
+            println!("{}", fyndr_core::query::SYNTAX);
+            Ok(())
+        }
         Cmd::Mcp => mcp::run(),
     }
 }

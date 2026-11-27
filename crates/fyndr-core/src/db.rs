@@ -157,7 +157,7 @@ impl Database {
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("tmp");
+        let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
         {
             let mut w = BufWriter::new(fs::File::create(&tmp)?);
             w.write_all(MAGIC)?;
